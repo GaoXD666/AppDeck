@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.appdeck.launcher2</string>
+	<key>CFBundleName</key>
+	<string>AppDeck</string>
+	<key>CFBundleExecutable</key>
+	<string>AppDeck</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>17</string>
+	<key>CFBundleIconFile</key>
+	<string>AppDeck</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>AppDeck 需要访问你的提醒事项，以便在面板中显示待办并直接勾选完成。</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>AppDeck 需要访问你的提醒事项，以便在面板中显示待办并直接勾选完成。</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>

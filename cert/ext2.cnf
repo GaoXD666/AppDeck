@@ -1,0 +1,10 @@
+[req]
+distinguished_name = dn
+x509_extensions = v3
+prompt = no
+[dn]
+CN = AppDeck Dev 2
+[v3]
+keyUsage = critical, digitalSignature
+extendedKeyUsage = codeSigning
+basicConstraints = CA:false
