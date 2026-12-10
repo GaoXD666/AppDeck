@@ -55,14 +55,24 @@ func toggleLoginItem() {
 // MARK: - 模型
 
 struct AppEntry: Identifiable, Hashable {
-    let id = UUID()
+    /// 身份即路径：后台重扫后同路径条目身份不变，SwiftUI 走 diff 而不是整树重建
+    var id: String { path }
     let name: String   // 显示名（本地化名，如「飞书」；Finder 里显示的就是它）
     let alias: String  // 磁盘文件名（如「Lark」），作为搜索兜底别名
     let path: String
     let pinyinFull: String
     let pinyinInitials: String
 
-    var icon: NSImage { NSWorkspace.shared.icon(forFile: path) }
+    /// 图标必须缓存：NSWorkspace.icon(forFile:) 每次都同步走 LaunchServices 读盘，
+    /// 而 body 每重算一次就重新求值一遍——不缓存等于每帧都在打磁盘
+    private static let iconCache = NSCache<NSString, NSImage>()
+
+    var icon: NSImage {
+        if let cached = Self.iconCache.object(forKey: path as NSString) { return cached }
+        let image = NSWorkspace.shared.icon(forFile: path)
+        Self.iconCache.setObject(image, forKey: path as NSString)
+        return image
+    }
 
     func matches(_ query: String) -> Bool {
         guard !query.isEmpty else { return true }
@@ -166,7 +176,10 @@ class Store: ObservableObject {
         return dir.appendingPathComponent("layout.json")
     }
 
-    init() { load() }
+    init() { load(); Self.live = self }
+
+    /// 供退出前兜底落盘（保存是防抖的，不 flush 会丢掉最后一次改动的尾巴）
+    static weak var live: Store?
 
     func load() {
         guard let data = try? Data(contentsOf: fileURL),
@@ -189,13 +202,31 @@ class Store: ObservableObject {
         }
     }
 
+    /// 保存走防抖 + 后台写盘：拖拽排序时每跨过一个瓷贴就调一次，
+    /// 同步 JSON 编码 + 写盘会把整条拖拽链路拖成幻灯片
+    private var saveWork: DispatchWorkItem?
+    private let saveQueue = DispatchQueue(label: "appdeck.store", qos: .utility)
+
     func save() {
+        saveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.writeNow() }
+        saveWork = work
+        saveQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    func flush() {
+        saveWork?.cancel()
+        saveWork = nil
+        writeNow()
+    }
+
+    private func writeNow() {
         let payload = SavedLayout(groups: groups, hiddenApps: Array(hiddenApps),
                                   pinnedApps: pinnedItems.filter { $0.kind == "app" }.map(\.path),
                                   pinnedItems: pinnedItems,
                                   customNames: customNames)
         guard let data = try? JSONEncoder().encode(payload) else { return }
-        try? data.write(to: fileURL)
+        try? data.write(to: fileURL, options: .atomic)
     }
 
     /// 自定义应用名：右键「重命名」写入，显示时优先于扫描名；留空恢复默认
@@ -344,6 +375,13 @@ class Store: ObservableObject {
 
 class AppScanner: ObservableObject {
     @Published var apps: [AppEntry] = []
+    /// path → 条目：分组瓷贴缩略图、常用行都要按路径反查，原来每次都线性扫全表
+    private(set) var byPath: [String: AppEntry] = [:]
+
+    private func apply(_ list: [AppEntry]) {
+        apps = list
+        byPath = Dictionary(list.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+    }
 
     /// 解析 app 的本地化显示名：Finder 里显示「飞书」，磁盘文件名却是 Lark.app——
     /// 中文名通常藏在 zh_CN/zh-Hans 的 InfoPlist.strings（CFBundleDisplayName）里。
@@ -392,7 +430,7 @@ class AppScanner: ObservableObject {
             let found = Self.scanStandardDirs()
             DispatchQueue.main.async {
                 guard let self, generation == self.scanGeneration else { return } // 已被更新的扫描取代
-                self.apps = found
+                self.apply(found)
                 // 全局补扫：用 mdfind（Spotlight 索引，秒回）找全盘所有 .app，
                 // 覆盖自建 app（如用 codex 构建、不在任何标准目录里的）
                 self.startGlobalScan()
@@ -451,11 +489,26 @@ class AppScanner: ObservableObject {
     }
 
     private func mergeGlobalResults(_ paths: [String]) {
+        let known = Set(apps.map(\.name))
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let extra = Self.collectGlobal(paths, known: known)
+            guard !extra.isEmpty else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.apply((self.apps + extra).sorted { $0.name.localizedCompare($1.name) == .orderedAscending })
+                print("[AppDeck] 全局补扫：+\(extra.count) 个（共 \(self.apps.count)）")
+            }
+        }
+    }
+
+    /// 过滤全盘 Spotlight 结果：逐条 fileExists + 读 InfoPlist.strings / Spotlight 元数据，
+    /// 纯文件 IO，必须留在后台——原来跑在主线程，每次补扫都卡一下面板
+    private static func collectGlobal(_ paths: [String], known: Set<String>) -> [AppEntry] {
         let fm = FileManager.default
         // 过滤噪音：库目录里的辅助程序、包管理器里的运行时、假 .app 目录
         let badMarkers = ["/Library/", "node_modules", "/Frameworks/", "/Helpers/",
                           "/.build/", "DerivedData", "/.Trash"]
-        var seenNames = Set(apps.map(\.name))
+        var seenNames = known
         var extra: [AppEntry] = []
         for path in paths {
             guard path.hasSuffix(".app") else { continue }
@@ -468,9 +521,7 @@ class AppScanner: ObservableObject {
             let py = toPinyin(name)
             extra.append(AppEntry(name: name, alias: fileBase, path: path, pinyinFull: py.full, pinyinInitials: py.initials))
         }
-        guard !extra.isEmpty else { return }
-        apps = (apps + extra).sorted { $0.name.localizedCompare($1.name) == .orderedAscending }
-        print("[AppDeck] 全局补扫：+\(extra.count) 个（共 \(apps.count)）")
+        return extra
     }
 }
 
@@ -907,6 +958,19 @@ enum SkyPalette {
 
 // MARK: - 天气天空背景（系统天气那种：整块面板就是一片会呼吸的天空）
 
+/// 悬停时换成手型指针：告诉用户这段文字可点
+private struct PointerOnHover: ViewModifier {
+    func body(content: Content) -> some View {
+        content.onHover { inside in
+            if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+        }
+    }
+}
+
+private extension View {
+    func pointerOnHover() -> some View { modifier(PointerOnHover()) }
+}
+
 private func skyRGB(_ hex: Int) -> Color {
     Color(red: Double((hex >> 16) & 0xFF) / 255,
           green: Double((hex >> 8) & 0xFF) / 255,
@@ -1008,11 +1072,11 @@ struct WeatherBackdrop: View {
         switch kind {
         case .clear:    return isNight ? [skyRGB(0x0A0F24), skyRGB(0x1B2A4A)] : [skyRGB(0x2A6BC2), skyRGB(0x7FB4EA)]
         case .partly:   return isNight ? [skyRGB(0x121931), skyRGB(0x293451)] : [skyRGB(0x3B7AC9), skyRGB(0x9AC3E7)]
-        case .overcast: return isNight ? [skyRGB(0x161B26), skyRGB(0x2B323F)] : [skyRGB(0x434E5D), skyRGB(0x74808C)]
-        case .fog:      return isNight ? [skyRGB(0x1A1F27), skyRGB(0x323943)] : [skyRGB(0x545E67), skyRGB(0x868F99)]
-        case .rain:     return isNight ? [skyRGB(0x0F131B), skyRGB(0x232934)] : [skyRGB(0x2D3643), skyRGB(0x576170)]
-        case .snow:     return isNight ? [skyRGB(0x1C232F), skyRGB(0x38414E)] : [skyRGB(0x64707D), skyRGB(0xA5B0BC)]
-        case .thunder:  return [skyRGB(0x191D25), skyRGB(0x383F4B)]
+        case .overcast: return isNight ? [skyRGB(0x161B26), skyRGB(0x2B323F)] : [skyRGB(0x5F6B7B), skyRGB(0x9AA6B3)]
+        case .fog:      return isNight ? [skyRGB(0x1A1F27), skyRGB(0x323943)] : [skyRGB(0x707A85), skyRGB(0xA9B2BB)]
+        case .rain:     return isNight ? [skyRGB(0x0F131B), skyRGB(0x232934)] : [skyRGB(0x454F5D), skyRGB(0x74808E)]
+        case .snow:     return isNight ? [skyRGB(0x1C232F), skyRGB(0x38414E)] : [skyRGB(0x7E8A97), skyRGB(0xB8C2CB)]
+        case .thunder:  return isNight ? [skyRGB(0x191D25), skyRGB(0x383F4B)] : [skyRGB(0x2E343F), skyRGB(0x555E6B)]
         }
     }
 
@@ -1033,7 +1097,9 @@ struct WeatherBackdrop: View {
             ZStack {
                 LinearGradient(colors: sky, startPoint: .top, endPoint: .bottom)
                 if animating {
-                    TimelineView(.animation) { tl in
+                    // 封顶 60fps：ProMotion 屏上 .animation 默认跟 120Hz 走，
+                    // 云层移速很慢，多出来的一倍重绘换不到任何观感
+                    TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { tl in
                         layers(size: geo.size, t: tl.date.timeIntervalSinceReferenceDate)
                     }
                 } else {
@@ -1051,13 +1117,14 @@ struct WeatherBackdrop: View {
             CelestialGlow(size: size, t: t, isNight: isNight,
                           strength: kind == .clear ? 1 : 0.55)
         }
-        // 云：三层视差——远层暗而慢，近层亮而快
+        // 云：三层视差——远层暗而慢，近层亮而快。
+        // 白天的云是亮的（暗云压得轻、亮云提得重），夜里才反过来；否则阴天白天会暗得像夜里
         CloudLayer(size: size, t: t, speed: 5, scale: 2.6,
-                   image: CloudTexture.dark, opacity: 0.34 * cover)
+                   image: CloudTexture.dark, opacity: (isNight ? 0.34 : 0.15) * cover)
         CloudLayer(size: size, t: t, speed: 9, scale: 1.9,
-                   image: CloudTexture.light, opacity: 0.20 * cover)
+                   image: CloudTexture.light, opacity: (isNight ? 0.20 : 0.30) * cover)
         CloudLayer(size: size, t: t, speed: 16, scale: 1.3,
-                   image: CloudTexture.light, opacity: 0.12 * cover)
+                   image: CloudTexture.light, opacity: (isNight ? 0.12 : 0.18) * cover)
         if kind == .rain || kind == .thunder {
             Precipitation(size: size, t: t, isSnow: false)
         } else if kind == .snow {
@@ -1081,6 +1148,9 @@ private struct CloudLayer: View {
     var body: some View {
         if let image, opacity > 0.01 {
             Canvas { ctx, _ in
+                // 透明度写进绘制上下文，而不是挂 .opacity() 修饰器——
+                // 后者会给每层云单独开一个离屏合成层，三层就是三次全屏混合
+                ctx.opacity = opacity
                 let tile = CGFloat(CloudTexture.side) * scale
                 let img = Image(decorative: image, scale: 1, orientation: .up)
                 let offset = CGFloat(t * speed).truncatingRemainder(dividingBy: Double(tile))
@@ -1094,7 +1164,6 @@ private struct CloudLayer: View {
                     y += tile
                 }
             }
-            .opacity(opacity)
         }
     }
 }
@@ -1205,6 +1274,8 @@ private struct Precipitation: View {
     var body: some View {
         Canvas { ctx, _ in
             let span = size.height + 120
+            // 全部粒子攒成一条 Path 一次绘制：逐粒子 fill/stroke 要走 70–90 次绘制提交
+            var path = Path()
             for i in 0..<(isSnow ? 70 : 90) {
                 let speed = isSnow ? 40 + rnd(i, 1) * 40 : 620 + rnd(i, 1) * 380
                 let y = (rnd(i, 2) * span + t * speed).truncatingRemainder(dividingBy: span) - 60
@@ -1212,53 +1283,18 @@ private struct Precipitation: View {
                 if isSnow {
                     let r = 1.2 + rnd(i, 4) * 1.6
                     let sway = sin(t * 0.8 + Double(i)) * 10
-                    ctx.fill(Path(ellipseIn: CGRect(x: x + sway - r, y: y - r, width: 2 * r, height: 2 * r)),
-                             with: .color(.white.opacity(0.55)))
+                    path.addEllipse(in: CGRect(x: x + sway - r, y: y - r, width: 2 * r, height: 2 * r))
                 } else {
-                    var line = Path()
-                    line.move(to: CGPoint(x: x, y: y))
-                    line.addLine(to: CGPoint(x: x - 5, y: y + 20))
-                    ctx.stroke(line, with: .color(.white.opacity(0.28)), lineWidth: 1)
+                    path.move(to: CGPoint(x: x, y: y))
+                    path.addLine(to: CGPoint(x: x - 5, y: y + 20))
                 }
             }
+            if isSnow {
+                ctx.fill(path, with: .color(.white.opacity(0.55)))
+            } else {
+                ctx.stroke(path, with: .color(.white.opacity(0.28)), lineWidth: 1)
+            }
         }
-    }
-}
-
-/// 面板背景：天空 + 一层压暗（透明度滑轨）+ 柔影。
-/// 液态玻璃、手绘边缘高光、内衬细框全部撤掉：天空是整块背景，叠上去只会显脏。
-struct GlassCard: ViewModifier {
-    var weatherCode: Int? = nil
-    var isNight: Bool = false
-    var skyAnimating: Bool = true
-    /// 面板本次呼出的时刻（timeIntervalSinceReferenceDate）
-    var skySince: TimeInterval = 0
-    /// 压暗强度（设置里的滑轨）：越大天空越暗
-    var scrim: Double = 0.15
-
-    /// 窗口层阴影已关（hasShadow=false，它以直角漏出圆角外），
-    /// 这里用 SwiftUI 自绘「模糊黑底 + 下沉」当柔影，跟着圆角走
-    private var softShadow: some View {
-        RoundedRectangle(cornerRadius: 26, style: .continuous)
-            .fill(Color.black.opacity(0.38))
-            .blur(radius: 22)
-            .offset(y: 12)
-    }
-
-    func body(content: Content) -> some View {
-        content
-            // 压暗层紧贴内容之下：图标/文字永远全不透明
-            .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(Color.black.opacity(scrim * 0.7))
-                    .allowsHitTesting(false)
-            )
-            .background(
-                WeatherBackdrop(code: weatherCode, isNight: isNight,
-                                animating: skyAnimating, since: skySince)
-                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-            )
-            .background(softShadow)
     }
 }
 
@@ -1374,7 +1410,8 @@ final class RemindersStore: ObservableObject {
     /// 诊断日志：授权链路反复出问题，关键节点落文件便于排查
     static func log(_ text: String) {
         let line = "[\(Date().description)] \(text)\n"
-        if let data = line.data(using: .utf8) {
+        guard let data = line.data(using: .utf8) else { return }
+        logQueue.async {
             if let fh = FileHandle(forWritingAtPath: "/tmp/appdeck.log") {
                 fh.seekToEndOfFile()
                 fh.write(data)
@@ -1502,7 +1539,7 @@ final class SystemStats: ObservableObject {
     @Published var weather: WeatherNow?  // 形如「上城区 ⛅️ 多云 28°」；nil = 尚未取到
     @Published var placeName: String = ""
 
-    struct WeatherNow: Codable {
+    struct WeatherNow: Codable, Equatable {
         var emoji: String
         var cond: String   // 中文天气描述（「多云」「小雨」…）
         var tempC: Int
@@ -1533,14 +1570,16 @@ final class SystemStats: ObservableObject {
     private var smcConn: io_connect_t = 0
     private var smcDead = false
 
+    /// 采样串行队列：IOKit / SMC / statfs 全是同步系统调用，
+    /// 放主线程会跟面板呼出动画、滚动抢同一批帧
+    private let sampleQueue = DispatchQueue(label: "appdeck.stats", qos: .utility)
+
     func start() {
         guard timer == nil else { return }
         LocationGate.shared.request()   // 天气坐标：系统定位优先，IP 兜底
-        refreshHardware()
-        refreshWeather(force: true)
+        tick()
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            self?.refreshHardware()
-            self?.refreshWeather(force: false)
+            self?.tick()
         }
     }
 
@@ -1549,11 +1588,26 @@ final class SystemStats: ObservableObject {
         timer = nil
     }
 
+    private func tick() {
+        refreshWeather(force: false)
+        sampleQueue.async { [weak self] in
+            self?.refreshHardware()
+        }
+    }
+
+    /// 值没变就不写 @Published：objectWillChange 是对象级的，
+    /// 一次无意义的赋值会把订阅它的整棵视图树标记为脏
+    private func publish<T: Equatable>(_ keyPath: ReferenceWritableKeyPath<SystemStats, T>, _ value: T) {
+        DispatchQueue.main.async {
+            if self[keyPath: keyPath] != value { self[keyPath: keyPath] = value }
+        }
+    }
+
     // MARK: 硬件
 
     private func refreshHardware() {
         // 地名由 LocationGate 异步反解后写缓存，这里每拍同步一次即可出现
-        placeName = UserDefaults.standard.string(forKey: "wxPlace") ?? ""
+        publish(\.placeName, UserDefaults.standard.string(forKey: "wxPlace") ?? "")
         refreshCPU()
         refreshGPU()
         refreshRAM()
@@ -1577,7 +1631,7 @@ final class SystemStats: ObservableObject {
         guard lastTotal > 0, total > lastTotal else { return }
         let dTotal = total - lastTotal
         guard dTotal > 0 else { return }
-        cpuPercent = Int((Double(busy - lastBusy) / Double(dTotal) * 100).rounded())
+        publish(\.cpuPercent, Int((Double(busy - lastBusy) / Double(dTotal) * 100).rounded()))
     }
 
     /// GPU 利用率：IOGPU 注册表 PerformanceStatistics["Device Utilization %"]，无需权限
@@ -1600,7 +1654,7 @@ final class SystemStats: ObservableObject {
                 IOObjectRelease(entry)
             }
         } while entry != 0
-        gpuPercent = best
+        publish(\.gpuPercent, best)
     }
 
     private func refreshRAM() {
@@ -1615,8 +1669,8 @@ final class SystemStats: ObservableObject {
         let ps = UInt64(vm_page_size)
         let total = ProcessInfo.processInfo.physicalMemory
         let used = (UInt64(vm.active_count) + UInt64(vm.wire_count) + UInt64(vm.compressor_page_count)) * ps
-        ramText = "\(gigabytes(used))/\(gigabytes(total))"
-        ramFraction = total > 0 ? min(Double(used) / Double(total), 1) : nil
+        publish(\.ramText, "\(gigabytes(used))/\(gigabytes(total))")
+        publish(\.ramFraction, total > 0 ? min(Double(used) / Double(total), 1) : nil)
     }
 
     private func refreshDisk() {
@@ -1625,8 +1679,8 @@ final class SystemStats: ObservableObject {
               let total = vals.volumeTotalCapacity else { return }
         let free = vals.volumeAvailableCapacityForImportantUsage ?? 0
         let used = max(total - Int(free), 0)
-        diskText = "\(gigabytes(UInt64(used)))/\(gigabytes(UInt64(total)))"
-        diskFraction = total > 0 ? min(Double(used) / Double(total), 1) : nil
+        publish(\.diskText, "\(gigabytes(UInt64(used)))/\(gigabytes(UInt64(total)))")
+        publish(\.diskFraction, total > 0 ? min(Double(used) / Double(total), 1) : nil)
     }
 
     /// 风扇转速：SMC 直读（FNum / F0Ac）。macOS 26 对三方 app 关闭了该通道，读不到就隐藏。
@@ -1642,7 +1696,7 @@ final class SystemStats: ObservableObject {
         guard let fnum = smcRead("FNum"), let fans = fnum.bytes.first, fans > 0 else { smcDead = true; return }
         guard let v = smcRead("F0Ac") else { smcDead = true; return }
         let rpm = Int(v.floatValue.rounded())
-        fanRPM = rpm > 0 ? rpm : nil
+        publish(\.fanRPM, rpm > 0 ? rpm : nil)
     }
 
     // MARK: SMC 最小实现（80 字节手工缓冲，严格按 C ABI 布局）
@@ -1719,9 +1773,10 @@ final class SystemStats: ObservableObject {
     }
 
     private func publishWeather(_ emoji: String, _ cond: String, _ tempC: Int, wind: Double? = nil, code: Int? = nil) {
-        placeName = UserDefaults.standard.string(forKey: "wxPlace") ?? ""
+        let place = UserDefaults.standard.string(forKey: "wxPlace") ?? ""
+        if placeName != place { placeName = place }
         let w = WeatherNow(emoji: emoji, cond: cond, tempC: tempC, wind: wind, code: code)
-        weather = w
+        if weather != w { weather = w }
         if let data = try? JSONEncoder().encode(w) {
             UserDefaults.standard.set(data, forKey: "weatherCacheV2")
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "weatherCacheV2Time")
@@ -1743,7 +1798,7 @@ final class SystemStats: ObservableObject {
                     guard !name.isEmpty else { return }
                     DispatchQueue.main.async {
                         UserDefaults.standard.set(name, forKey: "wxPlace")
-                        self.placeName = name
+                        if self.placeName != name { self.placeName = name }
                     }
                 }.resume()
             }
@@ -1924,6 +1979,7 @@ enum CountdownService {
             if let data = try? JSONEncoder().encode(newValue) {
                 UserDefaults.standard.set(data, forKey: "customCountdowns")
             }
+            nearestCache = nil
         }
     }
 
@@ -2037,8 +2093,16 @@ enum CountdownService {
     }
 
     /// 最近的一个（状态条展示用）
+    /// 状态条跟着 SystemStats 每 3 秒重算一次，而算一次要解 UserDefaults JSON +
+    /// 排 13 个节日；结果按天缓存，用户改自定义纪念日时清空
+    private static var nearestCache: (day: Date, event: Event?)?
+
     static func nearest(now: Date = Date()) -> Event? {
-        events(now: now).first
+        let today = Calendar.current.startOfDay(for: now)
+        if let c = nearestCache, c.day == today { return c.event }
+        let event = events(now: now).first
+        nearestCache = (today, event)
+        return event
     }
 }
 
@@ -2210,6 +2274,57 @@ struct NativeSearchField: NSViewRepresentable {
     }
 }
 
+/// 门面上的地名 + 天气：单独成视图。SystemStats 每 3 秒变一次，
+/// 若在 LauncherView.body 里直接读它的属性，整棵主视图会跟着每 3 秒重算一遍
+struct MastheadWeather: View {
+    @ObservedObject var stats: SystemStats
+    let isNight: Bool
+    let onOpen: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if !stats.placeName.isEmpty {
+                Text("·").foregroundStyle(.tertiary)
+            }
+
+            Button(action: onOpen) {
+                HStack(spacing: 6) {
+                    if !stats.placeName.isEmpty {
+                        Text(stats.placeName).foregroundStyle(.secondary)
+                    }
+                    if let w = stats.weather {
+                        WeatherGlyph(code: w.code,
+                                     isNight: isNight,
+                                     fallbackSymbol: w.symbol(isNight: isNight),
+                                     size: 22)
+                        Text("\(w.tempC)°").monospacedDigit()
+                        if !w.cond.isEmpty { Text(w.cond).foregroundStyle(.secondary) }
+                    } else {
+                        Text("--").monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .help("打开天气")
+            .pointerOnHover()
+        }
+    }
+}
+
+/// 天空背景：同样单独成视图，天气码变化不牵连主视图
+struct SkyBackdrop: View {
+    @ObservedObject var stats: SystemStats
+    let isNight: Bool
+    let animating: Bool
+    let since: TimeInterval
+
+    var body: some View {
+        WeatherBackdrop(code: stats.weather?.code, isNight: isNight,
+                        animating: animating, since: since)
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+}
+
 struct LauncherView: View {
     /// 每分钟时钟（驱动天空配色/昼夜动画切换随真实时间走）。
     /// 关键：必须做成静态单例——此前在 body 里内联 Timer.publish，
@@ -2226,7 +2341,7 @@ struct LauncherView: View {
 
     @State private var query = ""
     @State private var selectedGroupID: UUID?
-    @State private var hotKeyPreset: HotKeyPreset = HotKeyManager.shared.current
+    @State private var hotKeyCombo: HotKeyCombo? = HotKeyManager.shared.current
     @AppStorage("panelMode") private var panelMode: String = PanelMode.sideAvoid.rawValue
     @AppStorage("panelDisplay") private var panelDisplay = ""
     @State private var toast: String?
@@ -2272,7 +2387,7 @@ struct LauncherView: View {
 
     /// 夜间判定：跟天空配色同一套日出日落（日出前 40 分钟 / 日落后 30 分钟算夜）
     private var isNightNow: Bool {
-        if ProcessInfo.processInfo.environment["APPDECK_FAKE_NIGHT"] == "1" { return true }
+        if Self.fakeNight { return true }
         let cal = Calendar.current
         let dc = cal.dateComponents([.hour, .minute], from: clock)
         let nowMin = (dc.hour ?? 12) * 60 + (dc.minute ?? 0)
@@ -2280,17 +2395,23 @@ struct LauncherView: View {
         return nowMin < sun.sunrise - 40 || nowMin > sun.sunset + 30
     }
 
-    /// 把不透明度滑轨的浓度同步给窗口层 NSGlassEffectView。
-    /// 玻璃不再染天空色，只垫一层中性底——纯玻璃 + 天气动画，不做氛围染色
-    private func syncGlassTint() {
-        let color = NSColor.windowBackgroundColor.withAlphaComponent(glassOpacity)
-        NotificationCenter.default.post(name: Notification.Name("AppDeckGlassTint"), object: color)
+    /// 环境变量查一次就够：processInfo.environment 每次访问都会重建整张字典
+    private static let fakeNight = ProcessInfo.processInfo.environment["APPDECK_FAKE_NIGHT"] == "1"
+
+    /// 打开系统自带应用（日历 / 天气）：点完就收起面板，和点图标启动应用同款反馈
+    private func openSystemApp(_ bundleID: String) {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            showToast("没找到这个系统应用")
+            return
+        }
+        NotificationCenter.default.post(name: Notification.Name("AppDeckHidePanel"), object: nil)
+        NSWorkspace.shared.open(url)
     }
 
     /// 顶部常用行：手动置顶的应用 + 文件夹（按置顶顺序混排）
     private var pinnedItemsView: [(item: PinnedItem, entry: AppEntry?)] {
         store.pinnedItems.map { item in
-            (item, item.kind == "app" ? scanner.apps.first { $0.path == item.path } : nil)
+            (item, item.kind == "app" ? scanner.byPath[item.path] : nil)
         }
     }
 
@@ -2513,22 +2634,30 @@ struct LauncherView: View {
     /// 待办到期时间短文案：今天/明天只显时刻，其他显「M/d HH:mm」
     private func dueText(_ date: Date) -> String {
         let cal = Calendar.current
-        let fmt = DateFormatter()
         if cal.isDateInToday(date) {
-            fmt.dateFormat = "HH:mm"
-            return "今天 " + fmt.string(from: date)
+            return "今天 " + Self.timeFormatter.string(from: date)
         }
         if cal.isDateInTomorrow(date) {
-            fmt.dateFormat = "HH:mm"
-            return "明天 " + fmt.string(from: date)
+            return "明天 " + Self.timeFormatter.string(from: date)
         }
-        fmt.dateFormat = "M/d HH:mm"
-        return fmt.string(from: date)
+        return Self.dayTimeFormatter.string(from: date)
     }
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private static let dayTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "M/d HH:mm"
+        return f
+    }()
 
     /// 组内应用，用于分组瓷贴的缩略图
     private func miniApps(for group: AppGroup) -> [AppEntry] {
-        Array(group.appPaths.compactMap { p in scanner.apps.first { $0.path == p } }.prefix(4))
+        Array(group.appPaths.compactMap { scanner.byPath[$0] }.prefix(4))
     }
 
     /// 搜索栏：直接用系统 NSSearchField——放大镜、清除按钮、焦点环全是系统原样，
@@ -2593,7 +2722,12 @@ struct LauncherView: View {
                 }
                 .scrollTargetBehavior(.paging)   // 滚动整页吸附，不出现停在一半的状态
                 .frame(height: pageViewportHeight)
-                .id(pagerIdentity)               // 切分组/改搜索词 → 重建回到第一页
+                // 切分组/改搜索词 → 回到第一页。原先用 .id() 强制重建整棵托盘树，
+                // 悬停切组时每扫过一个瓷贴就要把全部图标重排一遍
+                .onChange(of: pagerIdentity) { _ in
+                    currentPage = 0
+                    proxy.scrollTo(0, anchor: .top)
+                }
                 .onScrollGeometryChange(for: CGFloat.self) { geo in
                     geo.contentOffset.y + geo.contentInsets.top
                 } action: { _, new in
@@ -2752,22 +2886,18 @@ struct LauncherView: View {
             .font(.system(size: 30, weight: .light))
             .monospacedDigit()
             Spacer(minLength: 0)
-            // 右侧信息压成一行，和大钟共用同一条基线：两边各一行，天然对齐
+            // 右侧信息压成一行，和大钟共用同一条基线：两边各一行，天然对齐。
+            // 日期点开系统日历，天气那块点开系统天气
             HStack(spacing: 6) {
-                Text(dateText)
-                if !stats.placeName.isEmpty {
-                    Text("·").foregroundStyle(.tertiary)
-                    Text(stats.placeName).foregroundStyle(.secondary)
+                Button { openSystemApp("com.apple.iCal") } label: {
+                    Text(dateText)
                 }
-                if let w = stats.weather {
-                    WeatherGlyph(code: w.code,
-                                 isNight: isNightNow,
-                                 fallbackSymbol: w.symbol(isNight: isNightNow),
-                                 size: 22)
-                    Text("\(w.tempC)°").monospacedDigit()
-                    if !w.cond.isEmpty { Text(w.cond).foregroundStyle(.secondary) }
-                } else {
-                    Text("--").monospacedDigit().foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+                .help("打开日历")
+                .pointerOnHover()
+
+                MastheadWeather(stats: stats, isNight: isNightNow) {
+                    openSystemApp("com.apple.weather")
                 }
             }
             .font(theme.font(12))
@@ -2776,16 +2906,19 @@ struct LauncherView: View {
         }
     }
 
-    private var clockText: String {
+    private var clockText: String { Self.clockFormatter.string(from: clock) }
+
+    /// 格式化器做成静态单例：DateFormatter 构造不便宜，而 body 每次重算都会走到
+    private static let clockFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm"
-        return f.string(from: clock)
-    }
+        return f
+    }()
 
     /// 系统日期格式（「12月8日 周二」）：跟系统语言走，不自造纪日语言
-    private var dateText: String {
-        clock.formatted(.dateTime.month().day().weekday(.abbreviated))
-    }
+    private var dateText: String { clock.formatted(Self.dateStyle) }
+
+    private static let dateStyle = Date.FormatStyle().month().day().weekday(.abbreviated)
 
     /// 区块小标题：横排、次要色、右侧带数量——macOS 分组列表的通用写法
     private func sectionHeader(_ title: String, _ count: Int? = nil) -> some View {
@@ -2847,9 +2980,7 @@ struct LauncherView: View {
             // 系统备注行（可关）：从仪表盘降为一行耳语
             if showStrip {
                 staged(1, StatusStripView(stats: stats, theme: theme)
-                    .padding(.top, 8)
-                    .onAppear { stats.start() }
-                    .onDisappear { stats.stop() })
+                    .padding(.top, 8))
             }
             Divider().padding(.top, 12)
 
@@ -3047,19 +3178,25 @@ struct LauncherView: View {
             }
             .padding(.horizontal, 2)
             } // 待办 + 页脚（底部收束区）
+
+            // 内容永远贴顶：窗口还没跟上内容高度的那一瞬间（待办行出现、字体调整），
+            // 默认的垂直居中会把顶部（时钟/状态条）一起裁掉
+            Spacer(minLength: 0)
         }
         .padding(.vertical, 16)
         .padding(.horizontal, 28)
         .frame(width: panelWidth)
-        .modifier(GlassCard(
-            weatherCode: stats.weather?.code,
-            isNight: isNightNow,
-            skyAnimating: skyAnimating,
-            skySince: skySince,
-            scrim: glassOpacity
-        ))
+        .background(
+            // 压暗层紧贴内容之下：图标/文字永远全不透明
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(Color.black.opacity(glassOpacity * 0.5))
+                .allowsHitTesting(false)
+        )
+        .background(
+            SkyBackdrop(stats: stats, isNight: isNightNow,
+                        animating: skyAnimating, since: skySince)
+        )
         .onReceive(LauncherView.clockTicker) { clock = $0 }
-        .onChange(of: glassOpacity) { _ in syncGlassTint() }
         .onChange(of: showReminders) { on in
             if on { reminders.requestAndLoad() }
         }
@@ -3069,7 +3206,6 @@ struct LauncherView: View {
         .onAppear {
             // 可读性保底落地：旧存量里过透的设置一次性抬到新默认（30% 起滑）
             if glassOpacity < 0.3 { glassOpacity = 0.35 }
-            syncGlassTint()
             // 设计验收模式：自动打开设置窗口供快照渲染
             if ProcessInfo.processInfo.environment["APPDECK_SNAPSHOT_SETTINGS"] == "1" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { openSettingsWindow() }
@@ -3086,6 +3222,9 @@ struct LauncherView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("AppDeckPanelHidden"))) { _ in
             skyAnimating = false
+            // 面板 orderOut 不会触发 SwiftUI onDisappear，采集器必须自己收——
+            // 否则隐藏期间每 3 秒还在主线程跑 IOKit / statfs
+            stats.stop()
         }
         .background(
             // 内容高度实测桥：任何布局变化（常用行换行、待办出现、字体调整、提示条…）
@@ -3196,6 +3335,7 @@ struct LauncherView: View {
         .onReceive(NotificationCenter.default.publisher(
             for: Notification.Name("AppDeckPanelShown"))) { _ in
             searchFocused = true
+            stats.start()
             // 每次呼出后台增量重扫（5 秒节流）：新装/重建的 app 及时出现，失效条目及时消失
             scanner.scanIfStale()
             // 运行中集合同理：面板收起期间启停的应用，下次呼出时对齐
@@ -3253,7 +3393,8 @@ struct LauncherView: View {
     private func openSettingsWindow() {
         SettingsWindowController.shared.toggle(
             theme: theme,
-            hotKey: Binding(get: { hotKeyPreset }, set: { selectHotKey($0) }),
+            hotKey: hotKeyCombo,
+            onHotKey: { selectHotKey($0) },
             onCommand: { cmd in
                 switch cmd {
                 case "rescan":
@@ -3320,12 +3461,17 @@ struct LauncherView: View {
     /// 系统原生输入弹窗。Popover 内用 SwiftUI sheet 可能不弹出，NSAlert 一定可用。
 
 
-    private func selectHotKey(_ preset: HotKeyPreset) {
-        let ok = HotKeyManager.shared.register(preset)
-        HotKeyManager.shared.save(preset)
-        hotKeyPreset = preset
-        guard !ok, preset != .off else { return }
-        hotKeyFailureAlert(preset: preset)
+    /// 换快捷键：注册失败（被系统/别的应用占用）就回滚，不把用不了的组合存下来
+    @discardableResult
+    private func selectHotKey(_ combo: HotKeyCombo?) -> Bool {
+        let ok = HotKeyManager.shared.register(combo)
+        if ok {
+            HotKeyManager.shared.save(combo)
+            hotKeyCombo = combo
+        } else {
+            HotKeyManager.shared.register(hotKeyCombo)   // 恢复原组合
+        }
+        return ok
     }
 
     private func selectPanelMode(_ mode: PanelMode) {
@@ -3356,10 +3502,6 @@ struct LauncherView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             NotificationCenter.default.post(name: Notification.Name("AppDeckPanelResize"), object: nil)
         }
-    }
-
-    private func hotKeyFailureAlert(preset: HotKeyPreset) {
-        showHotKeyFailureAlert(preset: preset)
     }
 
     private func exportLayout() {
@@ -3672,59 +3814,132 @@ func inputAlert(title: String, message: String, defaultValue: String,
     return value.isEmpty ? nil : value
 }
 
+private let logQueue = DispatchQueue(label: "appdeck.log", qos: .utility)
+
 private func logLaunch(_ text: String) {
     let line = "[\(Date().description)] \(text)\n"
-    if let fh = FileHandle(forWritingAtPath: "/tmp/appdeck.log") {
-        fh.seekToEndOfFile()
-        fh.write(line.data(using: .utf8)!)
-        try? fh.close()
-    } else {
-        try? line.data(using: .utf8)?.write(to: URL(fileURLWithPath: "/tmp/appdeck.log"))
+    // 写日志是 open/seek/write/close 四次系统调用，放在呼出/点击链路上会直接挤掉首帧
+    logQueue.async {
+        if let fh = FileHandle(forWritingAtPath: "/tmp/appdeck.log") {
+            fh.seekToEndOfFile()
+            fh.write(line.data(using: .utf8)!)
+            try? fh.close()
+        } else {
+            try? line.data(using: .utf8)?.write(to: URL(fileURLWithPath: "/tmp/appdeck.log"))
+        }
     }
 }
 
 // MARK: - 全局快捷键
 
-enum HotKeyPreset: String, CaseIterable, Identifiable {
-    case commandSpace
-    case optionSpace
-    case commandK
-    case controlSpace
-    case shiftSpace
-    case off
+/// 呼出/隐藏面板的快捷键：虚拟键码 + Carbon 修饰键掩码 + 显示名
+struct HotKeyCombo: Codable, Equatable {
+    var keyCode: UInt32
+    var carbonModifiers: UInt32
+    var label: String
 
-    var id: String { rawValue }
+    /// 没有任何修饰键：全局单键会在任何应用里都吃掉这个键（打字会受影响）
+    var isBareKey: Bool { carbonModifiers == 0 }
 
-    var label: String {
-        switch self {
-        case .commandSpace: return "⌘ Space"
-        case .optionSpace:  return "⌥ Space"
-        case .commandK:     return "⌘ K"
-        case .controlSpace: return "⌃ Space"
-        case .shiftSpace:   return "⇧ Space"
-        case .off:          return "关闭"
+    init(keyCode: UInt32, carbonModifiers: UInt32, label: String) {
+        self.keyCode = keyCode
+        self.carbonModifiers = carbonModifiers
+        self.label = label
+    }
+
+    /// 录制用：从按键事件构造
+    init?(event: NSEvent) {
+        var mods: UInt32 = 0
+        let f = event.modifierFlags
+        if f.contains(.control) { mods |= 0x1000 }
+        if f.contains(.option)  { mods |= 0x0800 }
+        if f.contains(.shift)   { mods |= 0x0200 }
+        if f.contains(.command) { mods |= 0x0100 }
+        self.keyCode = UInt32(event.keyCode)
+        self.carbonModifiers = mods
+        self.label = HotKeyCombo.label(keyCode: keyCode, modifiers: mods,
+                                       characters: event.charactersIgnoringModifiers)
+    }
+
+    static func label(keyCode: UInt32, modifiers: UInt32, characters: String?) -> String {
+        var s = ""
+        if modifiers & 0x1000 != 0 { s += "⌃" }
+        if modifiers & 0x0800 != 0 { s += "⌥" }
+        if modifiers & 0x0200 != 0 { s += "⇧" }
+        if modifiers & 0x0100 != 0 { s += "⌘" }
+        let specials: [UInt32: String] = [
+            49: "Space", 36: "Return", 48: "Tab", 51: "Delete", 117: "Forward Delete",
+            123: "←", 124: "→", 125: "↓", 126: "↑",
+            122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6",
+            98: "F7", 100: "F8", 101: "F9", 109: "F10", 103: "F11", 111: "F12",
+        ]
+        if let n = specials[keyCode] { return s + n }
+        if let c = characters?.uppercased(), c.count == 1 { return s + c }
+        return s + "键 \(keyCode)"
+    }
+}
+
+/// 快捷键录制：点一下进入录制，按下任意键（可带修饰键）即生效；Esc 取消
+struct HotKeyRecorder: View {
+    @Binding var combo: HotKeyCombo?
+    /// 返回是否注册成功（失败 = 被系统或别的应用占用）
+    var onCommit: (HotKeyCombo?) -> Bool
+
+    @State private var recording = false
+    @State private var monitor: Any?
+    @State private var warning: String?
+
+    /// 录制期间 Esc 归录制器用（取消），不让全局 Esc 顺手把设置窗口关掉
+    static var isRecording = false
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            HStack(spacing: 8) {
+                Button { recording ? stop() : start() } label: {
+                    Text(recording ? "按下快捷键…" : (combo?.label ?? "已关闭"))
+                        .frame(minWidth: 96)
+                }
+                .buttonStyle(.bordered)
+                Button("关闭") { commit(nil) }
+                    .disabled(combo == nil && !recording)
+            }
+            if let warning {
+                Text(warning)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+            }
+        }
+        .onDisappear { stop() }
+    }
+
+    private func start() {
+        recording = true
+        Self.isRecording = true
+        warning = nil
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
+            if ev.keyCode == 53 { stop(); return nil }      // Esc 取消录制
+            guard let c = HotKeyCombo(event: ev) else { return nil }
+            commit(c)
+            return nil
         }
     }
 
-    /// 虚拟键码：49 = Space，40 = K
-    var keyCode: UInt32 {
-        switch self {
-        case .commandSpace, .optionSpace, .controlSpace, .shiftSpace: return 49
-        case .commandK: return 40
-        case .off:      return 0
-        }
+    private func stop() {
+        recording = false
+        Self.isRecording = false
+        if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
     }
 
-    /// Carbon 修饰键掩码
-    var carbonModifiers: UInt32 {
-        switch self {
-        case .commandSpace: return 0x0100
-        case .optionSpace:  return 0x0800
-        case .commandK:     return 0x0100
-        case .controlSpace: return 0x1000
-        case .shiftSpace:   return 0x0200
-        case .off:          return 0
+    private func commit(_ c: HotKeyCombo?) {
+        if onCommit(c) {
+            combo = c
+            warning = (c?.isBareKey == true)
+                ? "没加修饰键：这个键在任何应用里都会被占用，建议加 ⌘ / ⌥ / ⌃"
+                : nil
+        } else {
+            warning = "这个组合键已被系统或其他应用占用，换一个"
         }
+        stop()
     }
 }
 
@@ -3737,7 +3952,7 @@ final class HotKeyManager {
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
     private let signature: OSType = 0x4144504B
-    private let defaultsKey = "hotKeyPreset"
+    private let defaultsKey = "hotKeyCombo"
 
     private init() { installEventHandler() }
 
@@ -3751,23 +3966,30 @@ final class HotKeyManager {
         }, 1, &spec, nil, &eventHandler)
     }
 
-    var current: HotKeyPreset {
-        HotKeyPreset(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .optionSpace
+    /// 当前快捷键；nil = 关闭
+    var current: HotKeyCombo? {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
+              let combo = try? JSONDecoder().decode(HotKeyCombo.self, from: data) else { return nil }
+        return combo
     }
 
-    func save(_ preset: HotKeyPreset) {
-        UserDefaults.standard.set(preset.rawValue, forKey: defaultsKey)
+    func save(_ combo: HotKeyCombo?) {
+        guard let combo, let data = try? JSONEncoder().encode(combo) else {
+            UserDefaults.standard.removeObject(forKey: defaultsKey)
+            return
+        }
+        UserDefaults.standard.set(data, forKey: defaultsKey)
     }
 
     /// 返回是否注册成功。失败通常是该组合已被系统或其它应用占用
     @discardableResult
-    func register(_ preset: HotKeyPreset) -> Bool {
+    func register(_ combo: HotKeyCombo?) -> Bool {
         unregister()
-        guard preset != .off else { return true }
+        guard let combo else { return true }
 
         let hotKeyID = EventHotKeyID(signature: signature, id: 1)
-        let status = RegisterEventHotKey(preset.keyCode,
-                                         preset.carbonModifiers,
+        let status = RegisterEventHotKey(combo.keyCode,
+                                         combo.carbonModifiers,
                                          hotKeyID,
                                          GetApplicationEventTarget(),
                                          0,
@@ -3836,8 +4058,12 @@ final class SettingsWindowController {
 
     var isVisible: Bool { window?.isVisible ?? false }
 
+    /// Esc 等场景：直接收起设置窗口
+    func close() { window?.orderOut(nil) }
+
     func toggle(theme: FontTheme,
-                hotKey: Binding<HotKeyPreset>,
+                hotKey: HotKeyCombo?,
+                onHotKey: @escaping (HotKeyCombo?) -> Bool,
                 onCommand: @escaping (String) -> Void,
                 anchorFrame: NSRect? = nil) {
         if let w = window, w.isVisible {
@@ -3847,7 +4073,8 @@ final class SettingsWindowController {
         let w = window ?? makeWindow()
         w.contentView = NSHostingView(rootView: SettingsRootView(
             theme: theme,
-            hotKey: hotKey,
+            initialHotKey: hotKey,
+            onHotKey: onHotKey,
             onCommand: onCommand
         ))
         // 位置：一律以主面板为中心（内建屏验收过的覆盖式位置关系），
@@ -3888,6 +4115,8 @@ final class SettingsWindowController {
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered, defer: false)
         w.title = "AppDeck 设置"
+        // 与面板统一：面板是深色天空，设置窗口也固定深色，避免浅色窗口割裂
+        w.appearance = NSAppearance(named: .darkAqua)
         w.titleVisibility = .hidden
         w.titlebarAppearsTransparent = true
         w.isMovableByWindowBackground = true
@@ -3901,8 +4130,22 @@ final class SettingsWindowController {
 /// 持久化值全部走 UserDefaults（@AppStorage），与主面板天然同频
 struct SettingsRootView: View {
     @ObservedObject var theme: FontTheme
-    var hotKey: Binding<HotKeyPreset>
+    var initialHotKey: HotKeyCombo?
+    var onHotKey: (HotKeyCombo?) -> Bool
     var onCommand: (String) -> Void
+
+    @State private var hotKey: HotKeyCombo?
+
+    init(theme: FontTheme,
+         initialHotKey: HotKeyCombo?,
+         onHotKey: @escaping (HotKeyCombo?) -> Bool,
+         onCommand: @escaping (String) -> Void) {
+        self.theme = theme
+        self.initialHotKey = initialHotKey
+        self.onHotKey = onHotKey
+        self.onCommand = onCommand
+        _hotKey = State(initialValue: initialHotKey)
+    }
 
     @AppStorage("glassOpacity") private var glassOpacity: Double = 0.35
     @AppStorage("showStatusStrip") private var showStrip = true
@@ -3949,10 +4192,11 @@ struct SettingsRootView: View {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    /// 标签栏：满宽大热区（整个标签块都可点），选中态 = 全力文字 + 底部刻线，
-    /// 未选中 = 次级墨色。左侧给红绿灯让位 72pt
+    /// 标签栏：三个标签等宽居中（不贴左也不贴右），选中态 = 全力文字 + 底部刻线，
+    /// 未选中 = 次级墨色。左右各留 78pt，红绿灯不会压到标签
     private var tabBar: some View {
         HStack(spacing: 0) {
+            Spacer(minLength: 78)
             ForEach(SettingsTab.allCases) { t in
                 let selected = tab == t
                 Button {
@@ -3971,15 +4215,14 @@ struct SettingsRootView: View {
                             .animation(.easeOut(duration: 0.15), value: tab)
                     }
                     .foregroundStyle(selected ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-                    .frame(maxWidth: .infinity)
+                    .frame(width: 104)
                     .padding(.vertical, 10)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
+            Spacer(minLength: 78)
         }
-        .padding(.leading, 72)
-        .padding(.trailing, 8)
         .padding(.top, 4)
     }
 
@@ -4027,10 +4270,7 @@ struct SettingsRootView: View {
                 )).labelsHidden().toggleStyle(.switch)
             }
             settingsRow("呼出 / 隐藏面板") {
-                Picker("", selection: hotKey) {
-                    ForEach(HotKeyPreset.allCases) { p in Text(p.label).tag(p) }
-                }
-                .labelsHidden().frame(width: 180)
+                HotKeyRecorder(combo: $hotKey, onCommit: onHotKey)
             }
             settingsRow("显示待办条") {
                 Toggle("", isOn: $showReminders).labelsHidden().toggleStyle(.switch)
@@ -4259,7 +4499,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var hostingView: DeckHostingView!
     private var eventMonitor: Any?
     private var keyMonitor: Any?
-    private var glassTintObserver: NSObjectProtocol?
 
     /// 面板净尺寸（内容实测）。呼出动画以它为基准，而不读 panel.frame——
     /// 收起动画会把 frame 停在缩回的位置，拿它当基准会每次呼出缩水一圈
@@ -4291,13 +4530,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 UserDefaults.standard.set(v, forKey: "panelMode")
             }
         }
-        // 一次性迁移：用户已把聚焦（Spotlight）改为 ⌥Space，AppDeck 换到 ⌘Space；
-        // 打过标记后不再强制，用户之后想换回 ⌥Space 随便换
-        if UserDefaults.standard.object(forKey: "migratedToCmdSpace") == nil {
-            UserDefaults.standard.set(true, forKey: "migratedToCmdSpace")
-            if UserDefaults.standard.string(forKey: "hotKeyPreset") == HotKeyPreset.optionSpace.rawValue {
-                UserDefaults.standard.set(HotKeyPreset.commandSpace.rawValue, forKey: "hotKeyPreset")
+        // 一次性迁移：旧版存的是预设枚举名，换成可录制的组合。
+        // 用独立标记而不是「hotKeyCombo 是否存在」判断——否则用户把快捷键关掉后，
+        // 下次启动又会把旧预设迁回来
+        if UserDefaults.standard.object(forKey: "migratedHotKeyCombo") == nil {
+            UserDefaults.standard.set(true, forKey: "migratedHotKeyCombo")
+            if let raw = UserDefaults.standard.string(forKey: "hotKeyPreset") {
+                let map: [String: HotKeyCombo] = [
+                    "commandSpace": .init(keyCode: 49, carbonModifiers: 0x0100, label: "⌘ Space"),
+                    "optionSpace":  .init(keyCode: 49, carbonModifiers: 0x0800, label: "⌥ Space"),
+                    "commandK":     .init(keyCode: 40, carbonModifiers: 0x0100, label: "⌘ K"),
+                    "controlSpace": .init(keyCode: 49, carbonModifiers: 0x1000, label: "⌃ Space"),
+                    "shiftSpace":   .init(keyCode: 49, carbonModifiers: 0x0200, label: "⇧ Space"),
+                ]
+                HotKeyManager.shared.save(map[raw])  // off / 未知 → nil（关闭）
             }
+            UserDefaults.standard.removeObject(forKey: "hotKeyPreset")
         }
         // 自愈：开机启动开关开启时，系统登录项里的 AppDeck 属于重复渠道，移除之；
         // 开关关闭时不清理——那可能是用户在系统设置里手动配的替代渠道
@@ -4327,8 +4575,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         panel.backgroundColor = .clear
         // 天空背景是暗的：面板固定用深色外观，文字/控件（含 NSSearchField）统一走浅色
         panel.appearance = NSAppearance(named: .darkAqua)
-        // 窗口阴影会以直角轮廓漏出玻璃圆角外（四角残留的元凶），关掉改用 SwiftUI 自绘柔影
-        panel.hasShadow = false
+        // 原生窗口阴影：靠内容层自己的圆角裁剪让阴影跟着圆角走（见下方 container 的 layer）
+        panel.hasShadow = true
         panel.isReleasedWhenClosed = false
         // .floating(3)：低于系统弹窗(modalPanel=8)，否则「新建分组」等弹窗会被面板压住
         panel.level = .floating
@@ -4344,26 +4592,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let container = NSView(frame: NSRect(origin: .zero, size: size))
         hosting.frame = container.bounds
         hosting.autoresizingMask = [.width, .height]
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: container.bounds)
-            glass.cornerRadius = 18
-            glass.autoresizingMask = [.width, .height]
-            // 尖角补刀：玻璃的背景采样在四角会漏出方形痕迹，给它自己的图层
-            // 再做一层圆角裁剪（裁玻璃自己的绘制，不动父层，避免 v66 那种布局冲突）
-            glass.wantsLayer = true
-            glass.layer?.cornerRadius = 18
-            glass.layer?.masksToBounds = true
-            container.addSubview(glass)
-            container.addSubview(hosting)
-            // SwiftUI 侧把天空 tint（含透明度滑轨的浓度）同步过来，染进窗口层玻璃
-            glassTintObserver = NotificationCenter.default.addObserver(
-                forName: Notification.Name("AppDeckGlassTint"), object: nil, queue: .main
-            ) { note in
-                glass.tintColor = note.object as? NSColor
-            }
-        } else {
-            container.addSubview(hosting)
-        }
+        // 窗口层不再垫 NSGlassEffectView：天空已经是不透明整块背景，玻璃完全被盖住，
+        // 只会在四个圆角外漏出方形边角（它的圆角裁剪对自身材质采样不生效）
+        container.addSubview(hosting)
+        // 内容层裁成圆角：原生窗口阴影按内容形状生成，裁了圆角阴影才不会是直角矩形
+        container.wantsLayer = true
+        container.layer?.cornerRadius = 21
+        container.layer?.masksToBounds = true
         panel.contentView = container
 
         // 点击面板外的任何地方 → 关闭
@@ -4381,11 +4616,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Esc 关闭面板（系统弹窗模态期间不拦截，避免影响 NSAlert 的取消键）
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
-            if let self = self, ev.keyCode == 53, self.isPanelVisible, NSApp.modalWindow == nil {
-                self.hidePanel()
-                return nil
-            }
-            return ev
+            guard let self, ev.keyCode == 53, NSApp.modalWindow == nil,
+                  !HotKeyRecorder.isRecording else { return ev }   // 录制中的 Esc 归录制器
+            // Esc：面板和设置窗口一起收（之前只收面板，设置窗口得手动叉掉）
+            if SettingsWindowController.shared.isVisible { SettingsWindowController.shared.close() }
+            if self.isPanelVisible { self.hidePanel() }
+            return nil
         }
 
         HotKeyManager.shared.onTrigger = { [weak self] in
@@ -4397,9 +4633,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] note in
             self?.schedulePanelResize(explicitHeight: note.object as? CGFloat)
         }
-        let preset = HotKeyManager.shared.current
-        if !HotKeyManager.shared.register(preset), preset != .off {
-            print("[AppDeck] 快捷键 \(preset.label) 注册失败，可能已被系统或其它应用占用")
+        if let combo = HotKeyManager.shared.current, !HotKeyManager.shared.register(combo) {
+            print("[AppDeck] 快捷键 \(combo.label) 注册失败，可能已被系统或其它应用占用")
         }
 
         // 诊断模式（默认关闭）：APPDECK_AUTOSHOW=1 启动时自动弹出面板并打印几何。
@@ -4484,6 +4719,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: 打开 / 关闭
 
+    func applicationWillTerminate(_ notification: Notification) {
+        Store.live?.flush()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !isPanelVisible {
             showPanel()
@@ -4495,6 +4734,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// 没开 → 打开；开着但在别的屏 → 搬过来；开着且就在鼠标屏 → 收起。
     /// 修复：面板遗留在另一块屏时，旧 toggle 会把它「收起」（用户视角＝没反应）
     private func smartToggle() {
+        // 设置窗口是面板的附属：呼出/收起面板时它跟着一起收，
+        // 否则收起面板后设置窗口还孤零零挂在桌面上
+        if SettingsWindowController.shared.isVisible { SettingsWindowController.shared.close() }
         let mouseScreen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
         if isPanelVisible, let ms = mouseScreen, let p = panel, p.screen != ms {
             // 面板遗留在别的屏：搬到你所在屏（showPanel 自带定位与显示）
@@ -4577,27 +4819,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard panel.isVisible else { return }
         // 收起：呼出的逆动作——缩小一点 + 向上飘回（来向是上方），easeIn 加速离场。
         // 比单纯淡出有「归位」感；0.16s 依旧快到不拖泥带水
-        let restFrame = panel.frame
-        let dw = restFrame.width * 0.02
-        let dh = restFrame.height * 0.02
-        let exitFrame = NSRect(x: restFrame.minX + dw / 2,
-                               y: restFrame.minY + dh / 2 + 8,
-                               width: restFrame.width - dw,
-                               height: restFrame.height - dh)
+        let container = panel.contentView
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.16
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            panel.animator().setFrame(exitFrame, display: true)
             panel.animator().alphaValue = 0
         }, completionHandler: {
             guard !self.wantsVisible else { return } // 已重新弹出，别关
             self.panel.orderOut(nil)
             self.panel.alphaValue = 1
+            container?.layer?.removeAnimation(forKey: "pop")
             NotificationCenter.default.post(name: Notification.Name("AppDeckPanelHidden"), object: nil)
-            // 几何复位到静止尺寸：呼出基准由 panelSize 提供，这里复位只是让
-            // 隐藏态的 frame 语义正确（诊断打印/快照拿到的是真实尺寸）
-            self.panel.setFrame(restFrame, display: false)
         })
+        // 缩放走内容层变换而不是改窗口 frame：改 frame 会让 SwiftUI 每帧重排整棵视图树
+        let out = CABasicAnimation(keyPath: "transform")
+        out.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+        out.toValue = NSValue(caTransform3D: Self.popTransform(scale: 0.98, lift: 8))
+        out.duration = 0.16
+        out.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        container?.layer?.add(out, forKey: "pop")
+    }
+
+    /// 呼出/收起的起始姿态：以内容中心为锚点缩放 + 上移 lift
+    private static func popTransform(scale: CGFloat, lift: CGFloat) -> CATransform3D {
+        CATransform3DConcat(CATransform3DMakeTranslation(0, lift, 0),
+                            CATransform3DMakeScale(scale, scale, 1))
     }
 
     /// 自主定位：位置完全由我们自己计算，不再经过 NSPopover。
@@ -4657,40 +4903,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         // 弹出：96.5% 尺寸 + 上方 10pt 轻落 + 渐显。纯 ease-out 无过冲——
-        // 奢侈品的动效是「重而稳」：0.32s 落定，不弹
-        let finalFrame = panel.frame
-        let dw = finalFrame.width * 0.035
-        let dh = finalFrame.height * 0.035
-        let startFrame = NSRect(x: finalFrame.minX + dw / 2,
-                                y: finalFrame.minY + dh / 2 + 10,
-                                width: finalFrame.width - dw,
-                                height: finalFrame.height - dh)
+        // 奢侈品的动效是「重而稳」：0.32s 落定，不弹。
+        // 窗口直接落在最终尺寸，缩放由内容层变换完成：改窗口 frame 会让 SwiftUI
+        // 每帧重新测量整棵视图树（0.32s ≈ 20 次全量布局），变换只是合成器的工作
+        let container = panel.contentView
         panel.alphaValue = 0
-        panel.setFrame(startFrame, display: false)
+        container?.layer?.transform = CATransform3DIdentity
+        let timing = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.32
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
-            panel.animator().setFrame(finalFrame, display: true)
+            ctx.timingFunction = timing
             panel.animator().alphaValue = 1
         })
-        NotificationCenter.default.post(name: Notification.Name("AppDeckPanelShown"), object: nil)
-        print("[AppDeck] showPanel btn=\(btnFrame) -> panel=\(panel.frame)")
+        let pop = CABasicAnimation(keyPath: "transform")
+        pop.fromValue = NSValue(caTransform3D: Self.popTransform(scale: 0.965, lift: 10))
+        pop.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        pop.duration = 0.32
+        pop.timingFunction = timing
+        container?.layer?.add(pop, forKey: "pop")
+        // 通知异步派发：观察者里有重扫、刷新运行中集合、拉待办这些活，
+        // 同步跑会把面板的首帧往后挤
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Notification.Name("AppDeckPanelShown"), object: nil)
+        }
+        if GridDebug.enabled { print("[AppDeck] showPanel btn=\(btnFrame) -> panel=\(panel.frame)") }
     }
 }
 
 // MARK: - 入口
 
 /// 快捷键注册失败的统一弹窗。
-func showHotKeyFailureAlert(preset: HotKeyPreset) {
-    let alert = NSAlert()
-    alert.messageText = "快捷键 \(preset.label) 注册失败"
-    alert.informativeText = "这个组合很可能已被系统或其它应用占用，换一个试试。"
-    alert.alertStyle = .warning
-    alert.addButton(withTitle: "知道了")
-    NSApp.activate(ignoringOtherApps: true)
-    alert.runModal()
-}
-
 /// 移除外部注册的经典登录项（Dock 右键「登录时打开」或系统设置里手动添加的那条）。
 /// app 的开机启动开关只管 launchAgentPath 指向的 LaunchAgent；系统登录项是重复渠道——
 /// LaunchAgent 直接执行二进制，不走 Launch Services 的「同 app 只开一次」去重，
